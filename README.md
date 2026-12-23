@@ -3,6 +3,19 @@
 [![Orienteering](https://img.shields.io/badge/sport-orienteering-blue.svg)](https://github.com/sportorg)
 [![Sportorg version](https://img.shields.io/github/v/release/sportorg/pysport)](https://github.com/sportorg/pysport)
 [![Orienteering](https://img.shields.io/github/stars/sportorg/pysport?style=social)](https://github.com/sportorg/pysport)
+SportOrg (UHF RFID & Finish Display Fork)
+
+Форк программы [SportOrg](https://github.com/sportorg/pysport) (на базе версии 1.8.0b2) для судейства соревнований с поддержкой бесконтактной UHF RFID-отметки и внешнего финишного табло.
+
+Основные доработки форка
+
+• UHF RFID (Impinj E710): считывание меток на створах, фильтрация повторных срабатываний, учет прохождений.
+• Поддержка Invelon: интеграция со считывателями и антеннами Invelon.
+• Внешнее финишное табло: вывод текущих финишных результатов и стартовых номеров.
+
+Скачать готовую сборку (Windows)
+
+Готовые сборки для Windows доступны в разделе Releases.
 
 # SportOrg
 
