@@ -3,6 +3,7 @@
 [![Orienteering](https://img.shields.io/badge/sport-orienteering-blue.svg)](https://github.com/sportorg)
 [![Sportorg version](https://img.shields.io/github/v/release/sportorg/pysport)](https://github.com/sportorg/pysport)
 [![Orienteering](https://img.shields.io/github/stars/sportorg/pysport?style=social)](https://github.com/sportorg/pysport)
+
 SportOrg (UHF RFID & Finish Display Fork)
 
 Форк программы [SportOrg](https://github.com/sportorg/pysport) (на базе версии 1.8.0b2) для судейства соревнований с поддержкой бесконтактной UHF RFID-отметки и внешнего финишного табло.
