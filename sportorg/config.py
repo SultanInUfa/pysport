@@ -7,7 +7,7 @@ from typing import Any, Dict
 from sportorg import paths
 
 NAME = "SportOrg"
-VERSION = "v1.8.0b2"
+VERSION = "1.8.0b2-rfid.1"
 PYTHON_VERSION = (
     f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 )
