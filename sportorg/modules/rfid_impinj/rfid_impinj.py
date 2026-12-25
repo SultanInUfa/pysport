@@ -1,6 +1,8 @@
+#protokol implementation Readres  RRU288x Impinj / Chafon / Invelon
 import os
-import ctypes
 import logging
+import serial
+import serial.tools.list_ports
 from queue import Empty, Queue
 from threading import Event, main_thread
 from time import sleep
@@ -10,13 +12,171 @@ from sportorg.common.otime import OTime
 from sportorg.models import memory
 from sportorg.models.memory import race
 
-BYTE = ctypes.c_ubyte
 
 # Транспортный контейнер для обмена сообщениями между потоками
 class ImpinjCommand:
     def __init__(self, command, data=None):
         self.command = command
         self.data = data
+
+
+class R2000SerialClient:
+    """Кроссплатформенная реализация бинарного протокола RRU288x (User Manual V2.25)"""
+    BAUD_MAP = {0: 9600, 1: 19200, 2: 38400, 5: 57600, 6: 115200}
+
+    def __init__(self, port: str, baud_idx: int = 6, timeout: float = 0.25):
+        self.port = port
+        self.baudrate = self.BAUD_MAP.get(int(baud_idx), 115200)
+        self.timeout = timeout
+        self.ser = None
+        self.com_adr = 0xFF
+
+    @staticmethod
+    def crc16(data: bytes) -> int:
+        crc = 0xFFFF
+        for byte in data:
+            crc ^= byte
+            for _ in range(8):
+                if crc & 0x0001:
+                    crc = (crc >> 1) ^ 0x8408
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
+    def open(self) -> bool:
+        try:
+            self.ser = serial.Serial(
+                port=self.port,
+                baudrate=self.baudrate,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=self.timeout,
+                write_timeout=0.5,
+            )
+            self.ser.reset_input_buffer()
+            self.ser.reset_output_buffer()
+            return self.ser.is_open
+        except Exception:
+            return False
+
+    def close(self):
+        if self.ser and self.ser.is_open:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+        self.ser = None
+
+    @classmethod
+    def auto_open(cls, baud_indices=(6, 5), timeout: float = 0.2):
+        """Аналог AutoOpenComPort: перебирает доступные COM-порты и ищет ридер по команде 0x21."""
+        ports = sorted(serial.tools.list_ports.comports(), key=lambda p: p.device)
+        for port_info in ports:
+            for b_idx in baud_indices:
+                client = cls(port=port_info.device, baud_idx=b_idx, timeout=timeout)
+                if client.open():
+                    status, _, payload = client.send_cmd(0x21)
+                    if status == 0x00 and len(payload) >= 12:
+                        return client
+                    client.close()
+        return None
+
+    def write_epc(self, epc_hex: str, password_hex: str = "00000000") -> tuple:
+        """
+        Команда 0x04 (Write EPC number, раздел 8.2.4 V2.25):
+        Data[] = ENum (1 byte, в словах) + Pwd (4 bytes) + WEPC (ENum * 2 bytes).
+        """
+        clean_epc = epc_hex.replace(" ", "").strip().upper()
+        if not clean_epc:
+            return 0xFF, -1
+
+        # Дополняем до целого числа слов (1 слово = 2 байта = 4 hex-символа)
+        if len(clean_epc) % 4 != 0:
+            clean_epc = clean_epc.zfill(((len(clean_epc) // 4) + 1) * 4)
+
+        wepc_bytes = bytes.fromhex(clean_epc)
+        word_len = len(wepc_bytes) // 2
+        if word_len == 0 or word_len >= 15:
+            return 0xFF, -1
+
+        clean_pwd = password_hex.replace(" ", "").strip().zfill(8)[:8]
+        pwd_bytes = bytes.fromhex(clean_pwd)
+
+        payload = bytes([word_len]) + pwd_bytes + wepc_bytes
+        status, _, resp_data = self.send_cmd(0x04, payload)
+        tag_err = resp_data[0] if (status == 0xFC and len(resp_data) >= 1) else 0
+        return status, tag_err
+
+
+    def send_cmd(self, cmd: int, data: bytes = b"") -> tuple:
+        """Отправляет фрейм [Len, Adr, Cmd, Data..., LSB_CRC, MSB_CRC] и читает ответ."""
+        if not self.ser or not self.ser.is_open:
+            return 0x30, 0xFF, b""
+
+        length = len(data) + 4
+        header = bytes([length, self.com_adr, cmd]) + data
+        crc = self.crc16(header)
+        frame = header + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
+
+        try:
+            self.ser.reset_input_buffer()
+            self.ser.write(frame)
+            self.ser.flush()
+
+            len_byte = self.ser.read(1)
+            if not len_byte:
+                return 0x30, self.com_adr, b""
+
+            resp_len = len_byte[0]
+            if resp_len < 5:
+                return 0xFD, self.com_adr, b""
+
+            rest = self.ser.read(resp_len)
+            if len(rest) < resp_len:
+                return 0x30, self.com_adr, b""
+
+            full_frame = len_byte + rest
+            if self.crc16(full_frame) != 0x0000:
+                return 0xFE, self.com_adr, b""
+
+            resp_adr = full_frame[1]
+            status = full_frame[3]
+            payload = full_frame[4:-2]
+            if self.com_adr == 0xFF and resp_adr != 0xFF:
+                self.com_adr = resp_adr
+            return status, resp_adr, payload
+        except Exception:
+            return 0x30, self.com_adr, b""
+
+    BAND_NAMES = {
+        0: "Full band (840-960 MHz)",
+        1: "Chinese band2",
+        2: "US band (902.75-927.25 MHz)",
+        3: "Korean band",
+        4: "EU band (865.1-867.9 MHz)",
+        6: "Ukraine band",
+        8: "Chinese band1",
+        9: "EU3 band",
+        12: "US band3",
+        18: "ETSI UPPER band",
+        33: "Russia band (916.2-919.8 MHz)",
+    }
+
+    def read_region(self) -> tuple:
+        """
+        Команда 0x9E (Read Region, раздел 8.4.45 V2.25).
+        Возвращает (status, fre_band, max_fre, min_fre, band_name).
+        """
+        status, _, data = self.send_cmd(0x9E)
+        if status == 0x00 and len(data) >= 3:
+            fre_band, max_fre, min_fre = data[0], data[1], data[2]
+            band_name = self.BAND_NAMES.get(fre_band, f"Band_{fre_band}")
+            return status, fre_band, max_fre, min_fre, band_name
+        return status, -1, -1, -1, "Unknown"
+
+        
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -206,28 +366,10 @@ class ImpinjThread(QThread):
         self.timeout_list = {}
         self.timeout = race().get_setting("readout_duplicate_timeout", 15000)
         
-        self.dll = None
+        self.r2000_client = None
         self.native_reader = None
-        self.frm_handle = ctypes.c_int(-1)
-        self.com_adr = BYTE(0xFF)
         self._logger.info(f"[RFID-INFO] Thread initialized. Assigned port from configurations: {self.port}")
 
-    def _init_dll(self):
-        try:
-            base_dir = os.path.dirname(os.path.abspath(__file__))
-            dll_path = os.path.abspath(os.path.join(base_dir, "..", "..", "libs", "rfid_impinj", "UHFReader288.dll"))
-            self._logger.info(f"[RFID-INFO] Attempting to load DLL at path: {dll_path}")
-            
-            if hasattr(os, 'add_dll_directory'):
-                try: os.add_dll_directory(os.path.dirname(dll_path))
-                except Exception: pass
-            
-            self.dll = ctypes.WinDLL(dll_path, winmode=0)
-            self._logger.info("[RFID-INFO] Library UHFReader288.dll successfully loaded into memory.")
-            return True
-        except Exception as e:
-            self._logger.error(f"[RFID-INFO] CRITICAL ERROR loading UHFReader288.dll: {e}")
-            return False
     def connect_reader(self):
         """Конфигурация и запуск выбранного типа оборудования перед стартом соревнований"""
         hw_type = race().get_setting("rfid_hardware_type", "impinj_r2000")
@@ -327,74 +469,99 @@ class ImpinjThread(QThread):
                 self._logger.error(f"[RFID-INFO] Ошибка запуска нативной Python сессии: {e}")
                 return False
 
+
         # ==================================================================
-        # РЕЖИМ 2: СТАНДАРТНЫЙ IMPINJ R2000 (C++ DLL)
+        # РЕЖИМ 2: СТАНДАРТНЫЙ IMPINJ R2000 / EX10 (БИНАРНЫЙ SERIAL ПРОТОКОЛ)
         # ==================================================================
         else:
-            if not self._init_dll(): return False
-            port_num = int("".join(filter(str.isdigit, str(self.port)))) if self.port and "".join(filter(str.isdigit, str(self.port))) else 0
-            if port_num == 0: return False
+            saved_baud_idx = int(race().get_setting("impinj_baud_rate_idx", 6))
 
-            saved_baud_idx = race().get_setting("impinj_baud_rate_idx", 6)
-            baud_rate = BYTE(int(saved_baud_idx))
+            if not self.port or str(self.port).lower() == "auto":
+                self._logger.info("[RFID-INFO] Запуск автопоиска порта для R2000...")
+                self.r2000_client = R2000SerialClient.auto_open(baud_idx=saved_baud_idx)
+                if not self.r2000_client:
+                    self._logger.error("[RFID-INFO] Автопоиск R2000 не нашел активный контроллер.")
+                    return False
+                self.port = self.r2000_client.port
+                self._logger.info(f"[RFID-INFO] Контроллер R2000 автоматически найден на {self.port}")
+                opened = True
+            else:
+                self.r2000_client = R2000SerialClient(port=str(self.port), baud_idx=saved_baud_idx)
+                self._logger.info(f"[RFID-INFO] Открытие порта: {self.port} via Serial (BaudIdx: {saved_baud_idx})")
+                opened = self.r2000_client.open()
 
-            self._logger.info(f"[RFID-INFO] Открытие COM-порта: COM{port_num} via DLL (BaudIdx: {baud_rate.value})")
-            res = self.dll.OpenComPort(ctypes.c_int(port_num), ctypes.byref(self.com_adr), baud_rate, ctypes.byref(self.frm_handle))
-            
-            if res == 0 and self.frm_handle.value >= 0:
-                self._logger.info(f"[RFID-INFO] COM-порт успешно открыт. FrmHandle: {self.frm_handle.value}")
+            if opened:
+                info_res, resp_adr, info_data = self.r2000_client.send_cmd(0x21)
+                if info_res == 0x00 and len(info_data) >= 12:
+                    r_type = info_data[2]
+                    pwr = info_data[6]
+                    ant_cfg0 = info_data[8]
+                    ant_cfg1 = info_data[10]
+                    chk_ant = info_data[11]
+                    self._logger.info(
+                        f"[RFID-BIN-DIAG] GetReaderInfo res=0x{info_res:02X} | Adr=0x{resp_adr:02X} | "
+                        f"Type=0x{r_type:02X} | AntCfg0=0x{ant_cfg0:02X} (bin:{ant_cfg0:08b}) | "
+                        f"AntCfg1=0x{ant_cfg1:02X} | CheckAnt={chk_ant}"
+                    )
+                else:
+                    self._logger.warning(f"[RFID-BIN-DIAG] Нет ответа на 0x21 (status=0x{info_res:02X})")
+                # Чтение текущего региона ДО настройки (0x9E)
+                reg_before_res, b_band, b_max, b_min, b_name = self.r2000_client.read_region()
+                if reg_before_res == 0x00:
+                    self._logger.info(
+                        f"[RFID-BIN-DIAG] Текущий регион (до): {b_name} "
+                        f"(Band={b_band}, MaxFre={b_max}, MinFre={b_min})"
+                    )
+                else:
+                    self._logger.warning(f"[RFID-BIN-DIAG] ReadRegion (0x9E) не поддержан или ошибка: res=0x{reg_before_res:02X}")
 
+                # Установка частотного региона (0x22, Format-2, V2.25 п. 8.4.2)
+                region_key = str(race().get_setting("impinj_region", "eu")).lower()
+                region_presets = {
+                    "eu": (4, 14, 0),
+                    "ru": (33, 3, 0),
+                    "us": (2, 49, 0),
+                }
+                if region_key in region_presets:
+                    fre_band, max_fre, min_fre = region_presets[region_key]
+                    freq_res, _, _ = self.r2000_client.send_cmd(0x22, bytes([0x00, fre_band, max_fre, min_fre]))
+                    self._logger.info(
+                        f"[RFID-BIN-DIAG] SetRegion (0x22) '{region_key.upper()}' "
+                        f"(Band={fre_band}, Max={max_fre}, Min={min_fre}) -> res=0x{freq_res:02X}"
+                    )
 
-                # --- ДИАГНОСТИКА КОНФИГУРАЦИИ ПОРТОВ ---
-                v_info = (BYTE * 2)()
-                r_type, tr_t, dmax, dmin, pwr, stime, ant_cfg0, beep, ant_cfg1, chk_ant = [BYTE(0) for _ in range(10)]
-                info_res = self.dll.GetReaderInformation(
-                    ctypes.byref(self.com_adr), v_info, ctypes.byref(r_type),
-                    ctypes.byref(tr_t), ctypes.byref(dmax), ctypes.byref(dmin),
-                    ctypes.byref(pwr), ctypes.byref(stime), ctypes.byref(ant_cfg0),
-                    ctypes.byref(beep), ctypes.byref(ant_cfg1), ctypes.byref(chk_ant),
-                    self.frm_handle
-                )
-                self._logger.info(
-                    f"[RFID-DLL-DIAG] GetReaderInfo res={info_res} | Type=0x{r_type.value:02X} | "
-                    f"AntCfg0=0x{ant_cfg0.value:02X} (bin:{ant_cfg0.value:08b}) | "
-                    f"AntCfg1=0x{ant_cfg1.value:02X} | CheckAnt={chk_ant.value}"
-                )
-                # ---------------------------------------
-                
-                saved_power = race().get_setting("impinj_rf_power", 30)
-                pwr_res = self.dll.SetRfPower(ctypes.byref(self.com_adr), BYTE(saved_power), self.frm_handle)
-         #      self.dll.SetRfPower(ctypes.byref(self.com_adr), BYTE(int(saved_power)), self.frm_handle)
-                self._logger.info(f"[RFID-DLL-DIAG] Запрос установки мощности: {saved_power} dBm -> код ответа: {pwr_res}")
+                    # Контрольное чтение региона ПОСЛЕ настройки (0x9E)
+                    reg_after_res, a_band, a_max, a_min, a_name = self.r2000_client.read_region()
+                    if reg_after_res == 0x00:
+                        self._logger.info(
+                            f"[RFID-BIN-DIAG] Реальный регион (после): {a_name} "
+                            f"(Band={a_band}, MaxFre={a_max}, MinFre={a_min})"
+                        )
 
-                self.dll.GetReaderInformation(
-                    ctypes.byref(self.com_adr), v_info, ctypes.byref(r_type),
-                    ctypes.byref(tr_t), ctypes.byref(dmax), ctypes.byref(dmin),
-                    ctypes.byref(pwr), ctypes.byref(stime), ctypes.byref(ant_cfg0),
-                    ctypes.byref(beep), ctypes.byref(ant_cfg1), ctypes.byref(chk_ant),
-                    self.frm_handle
-                )
-                self._logger.info(f"[RFID-DLL-DIAG] Реальная мощность в контроллере: {pwr.value} dBm")
+                saved_power = int(race().get_setting("impinj_rf_power", 30)) & 0x7F
+                pwr_res, _, _ = self.r2000_client.send_cmd(0x2F, bytes([saved_power]))
+                self._logger.info(f"[RFID-BIN-DIAG] Запрос установки мощности: {saved_power} dBm -> код ответа: 0x{pwr_res:02X}")
+
+                info_res2, _, info_data2 = self.r2000_client.send_cmd(0x21)
+                if info_res2 == 0x00 and len(info_data2) >= 7:
+                    self._logger.info(f"[RFID-BIN-DIAG] Реальная мощность в контроллере: {info_data2[6]} dBm")
+
                 saved_mask = int(race().get_setting("impinj_antenna_mask", 1))
                 if saved_mask == 0:
-                    saved_mask = 0xFF  # Если маска пустая, разрешаем все 8 портов
-                try:
-                    mux_res = self.dll.SetAntennaMultiplexing(
-                        ctypes.byref(self.com_adr),
-                        BYTE(saved_mask & 0xFF),
-                        self.frm_handle
-                     )
-                    self._logger.info(f"[RFID-DLL-DIAG] SetAntennaMultiplexing mask=0x{saved_mask & 0xFF:02X} -> res={mux_res}")
-                except Exception as e:
-                    self._logger.warning(f"[RFID-DLL-DIAG] SetAntennaMultiplexing error: {e}")
+                    saved_mask = 0xFF
+                mux_res, _, _ = self.r2000_client.send_cmd(0x3F, bytes([saved_mask & 0xFF]))
+                self._logger.info(f"[RFID-BIN-DIAG] SetAntennaMultiplexing (0x3F) mask=0x{saved_mask & 0xFF:02X} -> res=0x{mux_res:02X}")
 
-                check_ant_val = BYTE(1 if bool(race().get_setting("impinj_check_ant", True)) else 0)
-                try: self.dll.SetCheckAnt(ctypes.byref(self.com_adr), check_ant_val, self.frm_handle)
-                except Exception: pass
+                check_ant_val = 1 if bool(race().get_setting("impinj_check_ant", True)) else 0
+                self.r2000_client.send_cmd(0x66, bytes([check_ant_val]))
                 return True
-            
-            self._logger.error(f"[RFID-INFO] Не удалось открыть COM-порт через DLL. Код ответа: {res}")
+
+            self._logger.error(f"[RFID-INFO] Не удалось открыть порт {self.port} через Serial.")
             return False
+
+
+
+
     def run(self):
         if not self.connect_reader():
             self._logger.error("[RFID-INFO] Not starting, controller not connected")
@@ -423,77 +590,64 @@ class ImpinjThread(QThread):
             if self.native_reader: self.native_reader.disconnect()
             return
 
-        # --- Ветка стандартной Impinj C++ DLL ---
-        self._logger.info("[RFID-INFO] Цикл Inventory_G2 через C++ DLL запущен.")
+
+        # --- Ветка стандартного Impinj R2000 / EX10 (бинарный протокол 0x01) ---
+        self._logger.info("[RFID-INFO] Цикл Inventory_G2 (0x01) через Serial запущен.")
         loop_counter = 0
         saved_mask = int(race().get_setting("impinj_antenna_mask", 0))
-        self._logger.info(f"[RFID-DLL-DIAG] Start loop with saved_mask={saved_mask} (bin:{saved_mask:08b})")
+        self._logger.info(f"[RFID-BIN-DIAG] Start loop with saved_mask={saved_mask} (bin:{saved_mask:08b})")
 
         while main_thread().is_alive() and not self._stop_event.is_set():
             loop_counter += 1
             try:
-                saved_mask = race().get_setting("impinj_antenna_mask", 1)
+                saved_mask = int(race().get_setting("impinj_antenna_mask", 1))
                 active_antennas = [ant_idx for ant_idx in range(8) if saved_mask & (1 << ant_idx)]
-                if not active_antennas: active_antennas = [0]
+                if not active_antennas:
+                    active_antennas = [0]
 
                 for ant_idx in active_antennas:
-                    if self._stop_event.is_set(): break
-                    
-                    epc_buffer = (BYTE * 50000)()
-                    ant_respond_byte = BYTE(0)
-                    totallen = ctypes.c_int(0)
-                    card_num = ctypes.c_int(0)
-                    
-                    in_ant_byte = ctypes.c_ubyte(0x80 | ant_idx)
+                    if self._stop_event.is_set():
+                        break
 
-                    res = self.dll.Inventory_G2(
-                        ctypes.byref(self.com_adr), 
-                        BYTE(4), BYTE(0), BYTE(0), (BYTE * 2)(0, 0), BYTE(0), (BYTE * 100)(), BYTE(0),
-                        BYTE(0), BYTE(0), BYTE(0), BYTE(0), 
-                        in_ant_byte, 
-                        BYTE(1), BYTE(1),
-                        epc_buffer, 
-                        ctypes.byref(ant_respond_byte), 
-                        ctypes.byref(totallen), 
-                        ctypes.byref(card_num), 
-                        self.frm_handle
-                    )
+                    in_ant_byte = 0x80 | ant_idx
+                    # Формат 8.2.1: QValue=0x04, Session=0x00, Target=0x00, Ant=0x80|ant_idx, Scantime=0x01
+                    cmd_payload = bytes([0x04, 0x00, 0x00, in_ant_byte, 0x01])
+                    res, _, resp_payload = self.r2000_client.send_cmd(0x01, cmd_payload)
 
-                    #if loop_counter <= 3 or res not in (0x01, 0x02) or card_num.value > 0:
-                    #    self._logger.info(
-                    #        f"[RFID-DLL-STEP] Ant={ant_idx + 1} (InAnt=0x{in_ant_byte.value:02X}) -> "
-                    #        f"res=0x{res:02X} | RespAnt=0x{ant_respond_byte.value:02X} | "
-                    #        f"Cards={card_num.value} | TotalLen={totallen.value}"
-                    #    )
-                    
-                    if card_num.value > 0 and totallen.value > 0:
-                        bytes_data = [epc_buffer[i] for i in range(totallen.value)]
+                    # resp_payload для 0x01 (Status != 0x26): Ant(1) + Num(1) + EPC_LIST...
+                    if res in (0x01, 0x02, 0x03, 0x04) and len(resp_payload) >= 2:
+                        card_num = resp_payload[1]
+                        bytes_data = resp_payload[2:]
                         idx = 0
-                        for _ in range(card_num.value):
-                            if idx >= len(bytes_data): break
-                                
+                        for _ in range(card_num):
+                            if idx >= len(bytes_data):
+                                break
+
                             epc_len = bytes_data[idx]
-                            if idx + 1 + epc_len + 1 > len(bytes_data): break
-                                
+                            real_len = epc_len & 0x3F
+                            if idx + 1 + real_len + 1 > len(bytes_data):
+                                break
+
                             epc_start = idx + 1
-                            epc_end = epc_start + epc_len
+                            epc_end = epc_start + real_len
                             epc_bytes = bytes_data[epc_start:epc_end]
                             raw_hex = "".join(f"{b:02X}" for b in epc_bytes).upper()
-                            
+
                             rssi_val = bytes_data[epc_end]
                             idx = epc_end + 1
-                            
-                            if epc_len & 0x40: idx += 7
-                                
+
+                            if epc_len & 0x40:
+                                idx += 7
+
                             physical_antenna = ant_idx + 1
-                            self._logger.info(f'[RFID-DLL-READ] TAG READ: {raw_hex} | Antenna: {physical_antenna} | RSSI: {rssi_val}')
-                            
+                            self._logger.info(f'[RFID-BIN-READ] TAG READ: {raw_hex} | Antenna: {physical_antenna} | RSSI: {rssi_val}')
+
                             card_data = {
                                 "epc": " ".join(raw_hex[i:i+2] for i in range(0, len(raw_hex), 2)),
                                 "time": OTime.now(),
                                 "antenna": int(physical_antenna)
                             }
-                            
+
                             epc_key = card_data["epc"]
                             current_time = card_data["time"]
                             if epc_key not in self.timeout_list or current_time - self.timeout_list[epc_key] >= OTime(msec=self.timeout):
@@ -507,17 +661,24 @@ class ImpinjThread(QThread):
                 self._logger.error(f"[RFID-INFO] Error inside loop: {e}", exc_info=True)
             sleep(0.02)
 
-        if self.frm_handle.value >= 0:
-            self.dll.CloseSpecComPort(self.frm_handle)
-            self.frm_handle.value = -1
+        if self.r2000_client:
+            self.r2000_client.close()
+            self.r2000_client = None
 
+ 
     def change_power_on_the_fly(self, power_dbm: int):
         try:
             if self.native_reader and self.native_reader.ser and self.native_reader.ser.is_open:
                 self.native_reader.set_output_power(power_dbm)
-                self._logger.info(f"[RFID-LIVE-POWER] Мощность изменена на {power_dbm} dBm")
+                self._logger.info(f"[RFID-LIVE-POWER] Мощность Invelion изменена на {power_dbm} dBm")
+            elif self.r2000_client and self.r2000_client.ser and self.r2000_client.ser.is_open:
+                pwr_val = int(power_dbm) & 0x7F
+                res, _, _ = self.r2000_client.send_cmd(0x2F, bytes([pwr_val]))
+                self._logger.info(f"[RFID-LIVE-POWER] Мощность R2000 изменена на {pwr_val} dBm (res=0x{res:02X})")
         except Exception as e:
             self._logger.error(f"[RFID-LIVE-POWER] Сбой смены мощности: {e}")
+
+
 class ResultThread(QThread):
     data_sender = Signal(object)
     
@@ -647,6 +808,44 @@ class ImpinjClient:
         race().set_setting("impinj_rf_power", power_dbm)
         if self.is_alive() and self._impinj_thread:
             self._impinj_thread.change_power_on_the_fly(power_dbm)
+
+    def write_epc_sync(self, epc_hex: str, password_hex: str = "00000000") -> tuple:
+        """Безопасная запись нового EPC в метку (приостанавливает цикл чтения на время записи)."""
+        was_alive = self.is_alive()
+        target_port = self.port or race().get_setting("impinj_port", "auto")
+        baud_idx = int(race().get_setting("impinj_baud_rate_idx", 6))
+
+        if was_alive:
+            self.stop()
+            if self._impinj_thread:
+                self._impinj_thread.wait(1000)
+
+        client = None
+        try:
+            if not target_port or str(target_port).lower() == "auto":
+                client = R2000SerialClient.auto_open(baud_idx=baud_idx)
+            else:
+                client = R2000SerialClient(port=str(target_port), baud_idx=baud_idx)
+                if not client.open():
+                    client = None
+
+            if not client:
+                return False, "Не удалось открыть порт контроллера для записи"
+
+            status, tag_err = client.write_epc(epc_hex=epc_hex, password_hex=password_hex)
+            if status == 0x00:
+                return True, "EPC успешно записан"
+            return False, f"Ошибка записи: status=0x{status:02X}, tag_err=0x{tag_err:02X}"
+        except Exception as e:
+            return False, f"Исключение при записи EPC: {e}"
+        finally:
+            if client:
+                client.close()
+            if was_alive:
+                self.start()
+
+
+
 def detect_impinj_hardware(port_str, baud_idx):
     """
     Универсальная функция опроса параметров ридера для UI менеджера подключения.
@@ -690,88 +889,49 @@ def detect_impinj_hardware(port_str, baud_idx):
             return None
 
     # ==================================================================
-    # ПРОВЕРКА ДЛЯ РЕЖИМА STANDARD IMPINJ (C++ DLL)
+    # ПРОВЕРКА ДЛЯ РЕЖИМА STANDARD IMPINJ (Бинарный Serial протокол 0x21)
     # ==================================================================
+    client = None
     try:
         import configparser
         base_dir = os.path.dirname(os.path.abspath(__file__))
         libs_dir = os.path.abspath(os.path.join(base_dir, "..", "..", "libs", "rfid_impinj"))
-
         ini_path = os.path.join(libs_dir, "ReaderType.ini")
-        dll_path = os.path.join(libs_dir, "UHFReader288.dll")
-        
+
         config = configparser.ConfigParser(comment_prefixes=';')
         if os.path.exists(ini_path):
             config.read(ini_path, encoding='utf-8')
 
-        if not os.path.exists(dll_path):
-            logging.root.error(f"[RFID-ERROR] DLL library not found at path: {dll_path}")
-            return None
-            
-        if hasattr(os, 'add_dll_directory'):
-            try: os.add_dll_directory(os.path.dirname(dll_path))
-            except Exception: pass
-                
-        dll = ctypes.WinDLL(dll_path, winmode=0)
-        port_num = int("".join(filter(str.isdigit, str(port_str)))) if port_str else 0
-        if port_num == 0:
-            return None
-            
-        com_adr = ctypes.c_ubyte(0xFF)
-        baud_rate = ctypes.c_ubyte(baud_idx)
-        frm_handle = ctypes.c_int(0)
-        
-        result = dll.OpenComPort(ctypes.c_int(port_num), ctypes.byref(com_adr), baud_rate, ctypes.byref(frm_handle))
-        if result != 0:
-            return None
-            
-        try:
-            version_info = (ctypes.c_ubyte * 2)()
-            reader_type, tr_type, dmaxfre, dminfre, power_dbm, scan_time, ant_cfg0, beep_en, ant_cfg1, check_ant = [ctypes.c_ubyte(0) for _ in range(10)]
-            
-            info_res = dll.GetReaderInformation(
-                ctypes.byref(com_adr), version_info, ctypes.byref(reader_type),
-                ctypes.byref(tr_type), ctypes.byref(dmaxfre), ctypes.byref(dminfre),
-                ctypes.byref(power_dbm), ctypes.byref(scan_time), ctypes.byref(ant_cfg0),
-                ctypes.byref(beep_en), ctypes.byref(ant_cfg1), ctypes.byref(check_ant),
-                frm_handle
-            )
-            
-            hardware_ports = 4
-            firmware_version = "0.0"
-            reader_type_hex = "00"
-            chip_type = "Unknown"
-            model_name = "Unknown"
-            
-            if info_res == 0:
-                type_code = reader_type.value
-                reader_type_hex = f"0x{type_code:02X}"
-                firmware_version = f"{version_info[0]}.{version_info[1]}"
-                
-                section_name = reader_type_hex
-                if config.has_section(section_name):
-                    hardware_ports = config.getint(section_name, "AntennaNum", fallback=4)
-                    chip_type = config.get(section_name, "ChipType", fallback="EX10")
-                    model_name = config.get(section_name, "RDVersion", fallback="UHF-Reader")
-                else:
-                    hardware_ports = 16 if ant_cfg1.value > 0 else (8 if ant_cfg0.value > 0x0F else 4)
-                    model_name = f"Generic (Type {reader_type_hex})"
-                    chip_type = "EX10/R2000"
-                    
-            return {
-                "port": port_str,
-                "ports_count": hardware_ports,
-                "version": firmware_version,
-                "type": reader_type_hex,
-                "chip": chip_type,
-                "model": model_name
-            }
-        finally:
-            if frm_handle.value >= 0:
-                dll.CloseSpecComPort(frm_handle.value)
+        if not port_str or str(port_str).lower() == "auto":
+            client = R2000SerialClient.auto_open(baud_idx=int(baud_idx))
+            if not client:            
+                return None
+            port_str = client.port
+        else:
+            client = R2000SerialClient(port=str(port_str), baud_idx=int(baud_idx))
+            if not client.open():
+                return None
 
+        info_res, _, info_data = client.send_cmd(0x21)
+        if info_res != 0x00 or len(info_data) < 12:
+            return None
 
-        
+        firmware_version = f"{info_data[0]}.{info_data[1]}"
+        type_code = info_data[2]
+        ant_cfg0 = info_data[8]
+        ant_cfg1 = info_data[10]
+        reader_type_hex = f"0x{type_code:02X}"
+
+        section_name = reader_type_hex
+        if config.has_section(section_name):
+            hardware_ports = config.getint(section_name, "AntennaNum", fallback=4)
+            chip_type = config.get(section_name, "ChipType", fallback="EX10")
+            model_name = config.get(section_name, "RDVersion", fallback="UHF-Reader")
+        else:
+            hardware_ports = 16 if ant_cfg1 > 0 else (8 if ant_cfg0 > 0x0F else 4)
+            model_name = f"Generic (Type {reader_type_hex})"
+            chip_type = "EX10/R2000"
+
         return {
             "port": port_str,
             "ports_count": hardware_ports,
@@ -783,3 +943,6 @@ def detect_impinj_hardware(port_str, baud_idx):
     except Exception as e:
         logging.root.error(f"[RFID-ERROR] Critical detector error: {e}")
         return None
+    finally:
+        if client:
+            client.close()
