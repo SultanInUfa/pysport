@@ -47,7 +47,8 @@ class AboutDialog(QDialog):
                     "\t- Alexander Karpov,\n"
                     "\t- Alexei Zhulev,\n"
                     "\t- Semyon Yakimov,\n"
-                    "\t- Konstantin Bats."
+                    "\t- Konstantin Bats,\n"
+                    "\t- Sultanbekov Ernst.\n"
                 ),
             )
         )

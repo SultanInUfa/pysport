@@ -90,6 +90,7 @@ class ConsolePanelHandler(logging.Handler):
         )
 
 
+
 def is_reading_active():
     return (
         SIReaderClient().is_alive()
@@ -126,6 +127,7 @@ class MainWindow(QMainWindow):
         self.relay_number_assign = False
         self.split_printer_thread = None
         self.split_printer_queue = None
+        self.scoreboard_window = None  # <-- Ссылка на окно табло
 
     def show_window(self):
         try:
@@ -142,10 +144,31 @@ class MainWindow(QMainWindow):
         self.post_show()
 
     sportident_status = False
+    current_punch_system = None
+    
+    # Словарь иконок: SystemType -> {Активно: файл, Неактивно: файл}
+    punch_system_icons = {
+        SystemType.SPORTIDENT: {True: "sportident-on.png", False: "sportident.png"},
+        SystemType.SFR: {True: "sfr-on.png", False: "sfr.png"},
+        SystemType.SPORTIDUINO: {True: "sportiduino-on.png", False: "sportiduino.png"},
+        SystemType.RFID_IMPINJ: {True: "rfid-on.png", False: "rfid_impinj.png"},
+        SystemType.SRPID: {True: "srpid-on.png", False: "srpid.png"},
+        SystemType.HUICHANG: {True: "timecontour-on.png", False: "timecontour.png"},
+    }
+
     sportident_icon = {
         True: "sportident-on.png",
         False: "sportident.png",
     }
+
+    def open_scoreboard(self):
+        """Открывает или поднимает на передний план окно финишного табло"""
+        from sportorg.gui.dialogs.finish_scoreboard import FinishScoreboardWindow
+        if self.scoreboard_window is None:
+            self.scoreboard_window = FinishScoreboardWindow()
+        self.scoreboard_window.show()
+        self.scoreboard_window.raise_()
+        self.scoreboard_window.activateWindow()
 
     def teamwork(self, command):
         try:
@@ -235,15 +258,37 @@ class MainWindow(QMainWindow):
         False: "live.svg",
     }
 
-    def interval(self):
-        if is_reading_active() != self.sportident_status and hasattr(self, "toolbar"):
-            self.sportident_status = is_reading_active()
+    def update_punch_system_icon(self, force=False):
+        if not hasattr(self, "toolbar") or "sportident" not in self.toolbar_property:
+            return
+
+        reading_active = is_reading_active()
+        punch_system = race().get_punch_system()
+
+        if (
+            force
+            or reading_active != self.sportident_status
+            or punch_system != self.current_punch_system
+        ):
+            self.sportident_status = reading_active
+            self.current_punch_system = punch_system
+
+            icons = self.punch_system_icons.get(
+                punch_system, self.punch_system_icons[SystemType.SPORTIDENT]
+            )
+            icon_file = icons[self.sportident_status]
+
+            if not os.path.exists(config.icon_dir(icon_file)):
+                icon_file = self.punch_system_icons[SystemType.SPORTIDENT][
+                    self.sportident_status
+                ]
 
             self.toolbar_property["sportident"].setIcon(
-                QtGui.QIcon(
-                    config.icon_dir(self.sportident_icon[self.sportident_status])
-                )
+                QtGui.QIcon(config.icon_dir(icon_file))
             )
+
+    def interval(self):
+        self.update_punch_system_icon()
 
         huichang_management_action = self.action_by_id.get("huichang_management")
         if huichang_management_action is not None:
@@ -311,6 +356,8 @@ class MainWindow(QMainWindow):
         SrpidClient().stop()
         HuichangClient().stop()
         plugin_client.stop()
+        if self.scoreboard_window:
+            self.scoreboard_window.close()
 
     def _handle_plugin_events(self):
         race_updated = False
@@ -556,6 +603,40 @@ class MainWindow(QMainWindow):
                 if len(tb) == 4:
                     self.toolbar_property[tb[3]] = tb_action
                 self.toolbar.addAction(tb_action)
+        self.update_punch_system_icon(force=True)         
+        # ==================================================================
+        # 📺 КНОПКА ОТКРЫТИЯ ФИНИШНОГО ТАБЛО ДЛЯ ВТОРОГО МОНИТОРА
+        # ==================================================================
+        self.toolbar.addSeparator()
+        self.scoreboard_btn = QtWidgets.QPushButton("📺 Табло")
+        self.scoreboard_btn.setToolTip("Открыть окно финишного табло для второго монитора")
+        self.scoreboard_btn.setStyleSheet("padding: 4px 10px; font-weight: bold;")
+        self.scoreboard_btn.clicked.connect(self.open_scoreboard)
+        self.toolbar.addWidget(self.scoreboard_btn)          
+
+        # ==================================================================
+        # 🎛 БЛОК ЖИВОГО УПРАВЛЕНИЯ МОЩНОСТЬЮ RFID ДЛЯ INVELION
+        # ==================================================================
+        # Создаем текстовую подпись на панели инструментов
+        # self.rfid_power_label = QtWidgets.QLabel(" RFID Pwr: ")
+        # self.rfid_power_label.setStyleSheet("font-weight: bold; margin-left: 15px; color: #333;")
+        
+        # # Создаем числовой регулятор мощности (0 - 33 dBm)
+        # self.rfid_power_spin = QtWidgets.QSpinBox()
+        # self.rfid_power_spin.setRange(0, 33)
+        # self.rfid_power_spin.setSuffix(" dBm")
+        # self.rfid_power_spin.setFixedWidth(85)
+        
+        # # Загружаем сохраненный уровень мощности из настроек текущей гонки
+        # saved_power = race().get_setting("impinj_rf_power", 30)
+        # self.rfid_power_spin.setValue(int(saved_power))
+        
+        # # Привязываем изменение значения спинбокса к живому мосту управления клиента
+        # self.rfid_power_spin.valueChanged.connect(ImpinjClient().set_live_power)
+        
+        # # Интегрируем созданные виджеты в графическую ленту панели инструментов
+        # self.toolbar.addWidget(self.rfid_power_label)
+        # self.toolbar.addWidget(self.rfid_power_spin)
 
     def _show_live_context_menu(self, pos: QtCore.QPoint) -> None:
         live_enabled = race().get_setting("live_enabled", False)
@@ -818,6 +899,11 @@ class MainWindow(QMainWindow):
                     result = rg.get_result()
                     group = result.person.group if result.person else None
                     recalculate_results(recheck_results=False, group=group)
+
+                    # 👇 ОТПРАВЛЯЕМ РЕЗУЛЬТАТ НА ВТОРОЙ МОНИТОР (МЕСТО УЖЕ РАССЧИТАНО)
+                    if self.scoreboard_window and self.scoreboard_window.isVisible():
+                        self.scoreboard_window.add_result(result)
+    
                     if race().get_setting("split_printout", False):
                         try:
                             split_printout([result])
@@ -973,6 +1059,7 @@ class MainWindow(QMainWindow):
                     translate("Error"),
                     translate("Cannot read file, format unknown") + ": " + file_name,
                 )
+        self.update_punch_system_icon(force=True)         
 
     def split_printout_selected(self):
         if self.current_tab != 1:

@@ -1,4 +1,6 @@
+import ctypes
 import logging
+from PySide6.QtWidgets import QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QWidget , QMessageBox
 
 from sportorg import settings
 
@@ -13,12 +15,13 @@ try:
         QLabel,
         QLineEdit,
         QRadioButton,
+        QScrollArea,
         QTabWidget,
         QWidget,
     )
 except ModuleNotFoundError:
-    from PySide2.QtCore import QTime
-    from PySide2.QtWidgets import (
+    from PySide6.QtCore import QTime
+    from PySide6.QtWidgets import (
         QCheckBox,
         QDialog,
         QDialogButtonBox,
@@ -38,7 +41,7 @@ from sportorg.language import translate
 from sportorg.models.memory import SystemType, race
 from sportorg.models.result.result_tools import recalculate_results
 from sportorg.modules.sportident.sireader import SIReaderClient
-
+from sportorg.gui.dialogs.impinj_settings_dialog import ImpinjSettingsWidget  
 
 class TimekeepingPropertiesDialog(QDialog):
     def __init__(self):
@@ -55,7 +58,7 @@ class TimekeepingPropertiesDialog(QDialog):
         # self.setWindowIcon(QIcon(icon_dir('sportident.png')))
         self.setSizeGripEnabled(False)
         self.setModal(True)
-        self.setMinimumWidth(400)
+        self.setMinimumWidth(460)
         self.tab_widget = QTabWidget()
 
         # timekeeping tab
@@ -82,6 +85,20 @@ class TimekeepingPropertiesDialog(QDialog):
         self.punch_system_layout.addRow(self.punch_system_sportiduino)
         self.punch_system_impinj = QRadioButton(translate("RFID Impinj"))
         self.punch_system_layout.addRow(self.punch_system_impinj)
+
+        self.btn_go_to_impinj = QPushButton(translate("Configure Impinj..."))
+        self.btn_go_to_impinj.setFlat(True)  
+        self.btn_go_to_impinj.setStyleSheet("color: #0066cc; text-align: left; font-weight: bold; margin-left: 20px;")
+        self.btn_go_to_impinj.setVisible(False)
+        self.punch_system_layout.addRow(self.btn_go_to_impinj)
+        
+        # Показываем кнопку только если выбран пункт RFID Impinj
+        self.punch_system_impinj.toggled.connect(lambda checked: self.btn_go_to_impinj.setVisible(checked))
+        
+        # При клике открываем создаваемый метод создания отдельного окна
+        self.btn_go_to_impinj.clicked.connect(self.show_impinj_settings_dialog)
+
+       
         self.punch_system_srpid = QRadioButton(translate("SRPID"))
         self.punch_system_layout.addRow(self.punch_system_srpid)
         self.punch_system_huichang = QRadioButton(translate("Huichang"))
@@ -133,7 +150,18 @@ class TimekeepingPropertiesDialog(QDialog):
         self.chip_duplicate_layout.addRow(
             self.label_duplicate_timeout, self.item_duplicate_timeout
         )
+        # Круговая отметка прямо в группе повторного чтения
+        self.laps_mode_check = QCheckBox(translate("Круговая отметка"))
+        self.chip_duplicate_layout.addRow(self.laps_mode_check)
 
+        self.label_laps_finish_cp = QLabel(translate("Финишный / круговой КП"))
+        self.laps_finish_cp_spin = AdvSpinBox(minimum=-1, maximum=999, max_width=60)
+        self.laps_finish_cp_spin.setValue(90)
+        self.chip_duplicate_layout.addRow(
+            self.label_laps_finish_cp, self.laps_finish_cp_spin
+        )
+        self.laps_mode_check.toggled.connect(self.on_laps_mode_toggled)
+        
         self.tk_layout.addRow(self.chip_duplicate_box)
 
         self.assignment_mode = QCheckBox(translate("Assignment mode"))
@@ -221,7 +249,13 @@ class TimekeepingPropertiesDialog(QDialog):
 
         self.item_finish_cp = QRadioButton(translate("Control point (0 – any)"))
         self.item_finish_cp_value = AdvSpinBox(minimum=-1, maximum=999, max_width=60)
+        self.item_finish_cp_value.setValue(90)
         self.finish_layout.addRow(self.item_finish_cp, self.item_finish_cp_value)
+
+        self.laps_finish_cp_spin.valueChanged.connect(self.item_finish_cp_value.setValue)
+        self.item_finish_cp_value.valueChanged.connect(self.laps_finish_cp_spin.setValue)
+
+
         self.item_finish_beam = QRadioButton(translate("Light beam"))
         self.item_finish_beam.setDisabled(True)
         self.finish_layout.addRow(self.item_finish_beam)
@@ -240,7 +274,10 @@ class TimekeepingPropertiesDialog(QDialog):
         self.finish_layout.addRow(self.missed_finish_group_box)
 
         self.finish_group_box.setLayout(self.finish_layout)
+
         self.result_proc_layout.addRow(self.finish_group_box)
+
+
 
         self.result_proc_tab.setLayout(self.result_proc_layout)
 
@@ -375,23 +412,53 @@ class TimekeepingPropertiesDialog(QDialog):
         )
 
         self.tab_widget.addTab(
-            self.timekeeping_tab, translate("SPORTident (Sportiduino, ...) settings")
+            self._wrap_scroll(self.timekeeping_tab),
+            translate("SPORTident (Sportiduino, ...) settings"),
         )
-        self.tab_widget.addTab(self.result_proc_tab, translate("Result processing"))
-        self.tab_widget.addTab(self.scores_tab, translate("Scores"))
-        self.tab_widget.addTab(self.marked_route_tab, translate("Penalty calculation"))
-        self.tab_widget.addTab(self.time_settings_tab, translate("Time settings"))
-        self.tab_widget.addTab(self.credit_time_settings_tab, translate("Credit"))
+        self.tab_widget.addTab(
+            self._wrap_scroll(self.result_proc_tab),
+            translate("Result processing"),
+        )
+        self.tab_widget.addTab(
+            self._wrap_scroll(self.scores_tab),
+            translate("Scores"),
+        )
+        self.tab_widget.addTab(
+            self._wrap_scroll(self.marked_route_tab),
+            translate("Penalty calculation"),
+        )
+        self.tab_widget.addTab(
+            self._wrap_scroll(self.time_settings_tab),
+            translate("Time settings"),
+        )
+        self.tab_widget.addTab(
+            self._wrap_scroll(self.credit_time_settings_tab),
+            translate("Credit"),
+        )
 
+        
         def cancel_changes():
             self.close()
 
         def apply_changes():
+            # Настройки Impinj теперь сохраняются непосредственно при закрытии его собственного диалогового окна.
+            # Здесь мы просто проверяем, выбран ли режим, и если конкретный порт не настроен в race() — предупреждаем
+            if hasattr(self, 'punch_system_impinj') and self.punch_system_impinj.isChecked():
+                if race().get_setting("impinj_port", "auto") == "auto":
+                    QMessageBox.warning(
+                        self, 
+                        translate("Configuration incomplete"), 
+                        translate("Impinj RFID system selected, but controller not configured \n.") +
+                        translate("Please click 'Configure Impinj...' to set up the port and antennas.")
+                    )
+                    return
+
             try:
                 self.apply_changes_impl()
             except Exception as e:
                 logging.exception(e)
             self.close()
+
 
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.button_ok = button_box.button(QDialogButtonBox.Ok)
@@ -407,8 +474,35 @@ class TimekeepingPropertiesDialog(QDialog):
 
         self.set_values_from_model()
 
+        screen = self.screen()
+        if screen:
+            max_h = int(screen.availableGeometry().height() * 0.85)
+            self.setMaximumHeight(max_h)
+            self.resize(self.width(), min(650, max_h))
+
         self.show()
 
+
+    @staticmethod
+    def _wrap_scroll(widget: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidget(widget)
+        return scroll
+
+    def on_laps_mode_toggled(self, checked: bool):
+        """Включает или выключает режим круговой отметки (объединение + финиш по КП)."""
+        self.laps_finish_cp_spin.setEnabled(checked)
+        self.label_laps_finish_cp.setEnabled(checked)
+        if checked:
+            self.chip_duplicate_merge.setChecked(True)
+            self.item_finish_cp.setChecked(True)
+            if self.item_finish_cp_value.value() < 0:
+                self.item_finish_cp_value.setValue(90)
+            self.item_duplicate_timeout.setTime(QTime(0, 5, 0))
+
+            
     def on_assignment_mode(self):
         mode = False
         if self.assignment_mode.isChecked():
@@ -417,6 +511,9 @@ class TimekeepingPropertiesDialog(QDialog):
         self.finish_group_box.setDisabled(mode)
         self.chip_reading_box.setDisabled(mode)
         self.chip_duplicate_box.setDisabled(mode)
+        if hasattr(self, "laps_group_box"):
+            self.laps_group_box.setDisabled(mode)
+
 
     def _punch_system_options(self):
         return (
@@ -720,7 +817,24 @@ class TimekeepingPropertiesDialog(QDialog):
         credit_time_cp = obj.get_setting("credit_time_cp", 250)
         self.credit_time_cp_value.setValue(credit_time_cp)
 
+
+        is_laps_mode = (
+            duplicate_chip_processing == "merge" and finish_source == "cp"
+        )
+        self.laps_mode_check.blockSignals(True)
+        self.laps_mode_check.setChecked(is_laps_mode)
+        self.laps_mode_check.blockSignals(False)
+
+        self.laps_finish_cp_spin.blockSignals(True)
+        self.laps_finish_cp_spin.setValue(finish_cp_number)
+        self.laps_finish_cp_spin.blockSignals(False)
+        self.laps_finish_cp_spin.setEnabled(is_laps_mode)
+        self.label_laps_finish_cp.setEnabled(is_laps_mode)
+
+
     def apply_changes_impl(self):
+
+		
         obj = race()
 
         start_source = "protocol"
@@ -893,4 +1007,44 @@ class TimekeepingPropertiesDialog(QDialog):
         obj.set_setting("credit_time_enabled", not credit_time_disabled)
         obj.set_setting("credit_time_cp", self.credit_time_cp_value.value())
 
+        if self.punch_system_impinj.isChecked():
+            # Берем актуальный порт напрямую из базы данных соревнований
+            impinj_port_val = obj.get_setting("impinj_port", "auto")
+            if impinj_port_val != "auto":
+                obj.set_setting("system_port", impinj_port_val)
+                
+            # 📌 ДОБАВИТЬ ЭТУ СТРОКУ ДЛЯ НАДЕЖНОСТИ:
+            # Если в диалоге выбран Impinj, но подтип оборудования пустой — принудительно ставим invelion
+            if obj.get_setting("rfid_hardware_type") is None:
+                obj.set_setting("rfid_hardware_type", "invelion")
+
         recalculate_results(recheck_results=False)
+        main_window = GlobalAccess().get_main_window()
+        if main_window and hasattr(main_window, "update_punch_system_icon"):
+            main_window.update_punch_system_icon(force=True)
+
+    def show_impinj_settings_dialog(self):
+        """Открывает настройки Impinj в отдельном модальном окне."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("RFID Impinj Settings")
+        dialog.setModal(True)
+        dialog.setMinimumWidth(450)
+        
+        dlg_layout = QVBoxLayout(dialog)
+        
+        # Создаем оригинальный виджет настроек внутри нового диалога
+        settings_widget = ImpinjSettingsWidget(dialog)
+        dlg_layout.addWidget(settings_widget)
+        
+        # Стандартные кнопки ОК / Отмена для диалога настроек Impinj
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog)
+        button_box.button(QDialogButtonBox.Ok).setText(translate("OK"))
+        button_box.button(QDialogButtonBox.Cancel).setText(translate("Cancel"))
+        
+        # При нажатии ОК — сохраняем настройки конкретно этого модуля
+        button_box.accepted.connect(lambda: [settings_widget.save_settings(), dialog.accept()])
+        button_box.rejected.connect(dialog.reject)
+        dlg_layout.addWidget(button_box)
+        
+        # Запускаем окно (все подключения сигналов должны быть строго ДО этой строки)
+        dialog.exec()
